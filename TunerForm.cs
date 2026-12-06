@@ -14,6 +14,11 @@ namespace GrokGuitar
         private static readonly Color Ink = Color.FromArgb(242, 245, 249);
         private static readonly Color Muted = Color.FromArgb(170, 183, 199);
         private static readonly Color Mint = Color.FromArgb(125, 234, 184);
+        private const int DefaultUpdatesPerSecond = 2;
+        private const int PitchHoldMilliseconds = 2000;
+        private static readonly int[] UpdateRates = { 1, 2, 4, 8, 15 };
+        private static readonly string RateFile = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Grok Guitar", "display-rate.txt");
         private static readonly (string Note, double Hz)[] Strings =
         {
             ("E2", 82.4069), ("A2", 110), ("D3", 146.8324),
@@ -21,6 +26,7 @@ namespace GrokGuitar
         };
 
         private readonly ComboBox inputs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 235 };
+        private readonly ComboBox displayRate = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 94 };
         private readonly Button listen = MakeButton("Start listening");
         private readonly Button replay = MakeButton("Replay mic audio");
         private readonly Label status = MakeLabel("Choose a microphone, then start listening.", 11, Muted);
@@ -38,6 +44,7 @@ namespace GrokGuitar
         private MemoryStream? playbackWave;
         private int filled, selected, lastDetected = -1;
         private double? previous;
+        private long nextDisplayUpdate, lastPitchAt;
 
         private sealed class Input
         {
@@ -69,7 +76,23 @@ namespace GrokGuitar
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 31));
             Controls.Add(layout);
             layout.Controls.Add(MakeLabel("Guitar tuner", 28, Ink), 0, 0);
-            layout.Controls.Add(MakeLabel("Standard tuning   •   A4 = 440 Hz", 11, Muted), 0, 1);
+            var settings = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+            settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            settings.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            settings.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            settings.Controls.Add(MakeLabel("Standard tuning   •   A4 = 440 Hz", 11, Muted), 0, 0);
+            settings.Controls.Add(MakeLabel("Pitch refresh", 11, Muted), 1, 0);
+            displayRate.AccessibleName = "Pitch readout updates per second";
+            foreach (int rate in UpdateRates)
+                displayRate.Items.Add($"{rate} Hz");
+            displayRate.SelectedIndex = Array.IndexOf(UpdateRates, ReadDisplayRate());
+            displayRate.SelectedIndexChanged += (_, _) =>
+            {
+                nextDisplayUpdate = 0;
+                SaveDisplayRate(UpdateRates[displayRate.SelectedIndex]);
+            };
+            settings.Controls.Add(displayRate, 2, 0);
+            layout.Controls.Add(settings, 0, 1);
             var instruments = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
             instruments.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             instruments.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
@@ -134,6 +157,29 @@ namespace GrokGuitar
             Text = title, AutoSize = true, ForeColor = color, Font = new Font("Segoe UI", size)
         };
 
+        private static int ReadDisplayRate()
+        {
+            try
+            {
+                if (int.TryParse(File.ReadAllText(RateFile), out int rate) && Array.IndexOf(UpdateRates, rate) >= 0)
+                    return rate;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return DefaultUpdatesPerSecond;
+        }
+
+        private static void SaveDisplayRate(int rate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(RateFile)!);
+                File.WriteAllText(RateFile, rate.ToString());
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         private void SelectTarget(int selection)
         {
             selected = selection;
@@ -143,7 +189,7 @@ namespace GrokGuitar
                 targets[i].BackColor = i == selected ? Mint : Surface;
                 targets[i].ForeColor = i == selected ? Background : Ink;
             }
-            ShowPitch(previous);
+            RefreshPitch(Environment.TickCount64, force: true);
         }
 
         private void ToggleListening()
@@ -158,6 +204,7 @@ namespace GrokGuitar
             {
                 mic = new Microphone(((Input)inputs.SelectedItem).Id);
                 recent.Clear();
+                nextDisplayUpdate = 0;
                 replay.Enabled = false;
                 inputs.Enabled = false;
                 listen.Text = "Stop listening";
@@ -179,6 +226,7 @@ namespace GrokGuitar
             filled = 0;
             lastDetected = -1;
             previous = null;
+            nextDisplayUpdate = 0;
             inputs.Enabled = true;
             listen.Text = "Start listening";
             inputMeter.UpdateLevel(false, 0);
@@ -261,18 +309,31 @@ namespace GrokGuitar
                 replay.Enabled = true;
                 inputMeter.UpdateLevel(true, peak);
             }
-            if (!changed || filled < frame.Length)
+            long now = Environment.TickCount64;
+            if (changed && filled >= frame.Length && detector.Detect(frame) is double pitch)
+            {
+                if (previous.HasValue && now - lastPitchAt < 250 && Math.Abs(Cents(pitch, previous.Value)) < 35)
+                    pitch = 0.55 * pitch + 0.45 * previous.Value;
+                previous = pitch;
+                lastPitchAt = now;
+            }
+            RefreshPitch(now);
+        }
+
+        private void RefreshPitch(long now, bool force = false)
+        {
+            if (!force && now < nextDisplayUpdate)
                 return;
-            double? pitch = detector.Detect(frame);
-            if (pitch.HasValue && previous.HasValue && Math.Abs(Cents(pitch.Value, previous.Value)) < 35)
-                pitch = 0.55 * pitch.Value + 0.45 * previous.Value;
-            previous = pitch;
-            ShowPitch(pitch);
+
+            nextDisplayUpdate = now + 1000 / UpdateRates[displayRate.SelectedIndex];
+            bool held = now - lastPitchAt >= 250;
+            double? pitch = now - lastPitchAt < PitchHoldMilliseconds ? previous : null;
+            ShowPitch(pitch, held && pitch.HasValue);
         }
 
         private static double Cents(double measured, double reference) => 1200 * Math.Log2(measured / reference);
 
-        private void ShowPitch(double? pitch)
+        private void ShowPitch(double? pitch, bool held = false)
         {
             int index = selected - 1;
             if (pitch.HasValue && index < 0)
@@ -284,11 +345,16 @@ namespace GrokGuitar
                 lastDetected = index;
             }
             guitar.HighlightString(index >= 0 ? index : lastDetected);
-            meter.Note = index < 0 ? "—" : Strings[index].Note;
-            meter.Offset = pitch.HasValue ? Cents(pitch.Value, Strings[index].Hz) : (double?)null;
-            meter.Detail = pitch.HasValue
-                ? $"{pitch.Value:0.0} Hz   /   {Strings[index].Hz:0.0} Hz target"
+            string note = index < 0 ? "—" : Strings[index].Note;
+            double? offset = pitch.HasValue ? Cents(pitch.Value, Strings[index].Hz) : (double?)null;
+            string detail = pitch.HasValue
+                ? $"{pitch.Value:0.0} Hz   /   {Strings[index].Hz:0.0} Hz target{(held ? "   •   Last reading" : "")}"
                 : "Waiting for a note";
+            if (meter.Note == note && meter.Detail == detail && meter.Offset == offset)
+                return;
+            meter.Note = note;
+            meter.Offset = offset;
+            meter.Detail = detail;
             meter.Invalidate();
         }
 
